@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { pool, initSchema, closePool, getChallenges, getChallenge, getAllTasks, getTask, getContestPublication, countUnreadyChallenges, type ChallengeRow } from "./db.js";
+import { pool, initSchema, closePool, getChallenges, getChallenge, getAllTasks, getTask, getTaskGovernance, getContestPublication, countUnreadyChallenges, type ChallengeRow } from "./db.js";
 import {
   resetRunState,
   saveContestChallenges,
@@ -32,6 +32,7 @@ import {
   markTaskDeletionStopped,
   getTaskForExecution,
   renderTaskSnapshot,
+  renderTaskGovernanceSnapshot,
   generateReport,
   generateContestSummary,
   exportDatabaseHistory,
@@ -56,6 +57,10 @@ function equal(actual: unknown, expected: unknown, message: string): void {
   assert.equal(actual, expected, message);
   assertions++;
 }
+function deepEqual(actual: unknown, expected: unknown, message: string): void {
+  assert.deepStrictEqual(actual, expected, message);
+  assertions++;
+}
 async function rejects(action: () => Promise<unknown>, pattern: RegExp, message: string): Promise<void> {
   await assert.rejects(action, pattern, message);
   assertions++;
@@ -78,6 +83,8 @@ async function setupContest(names = ["A", "B", "C"]): Promise<ChallengeRow[]> {
 
 async function main(): Promise<void> {
   await initSchema();
+  await pool.query("DROP TRIGGER IF EXISTS selftest_reject_task_governance ON task_governance");
+  await pool.query("DROP FUNCTION IF EXISTS selftest_reject_task_governance()");
   config.ctfPlannerConcurrency = 2;
   try {
     console.log("[selftest] 1. Challenge 创建、输入校验与激活上限");
@@ -131,11 +138,18 @@ async function main(): Promise<void> {
     ok(!plannerToolNames.includes("complete_task"), "Planner 不与 Worker 共用普通 complete_task 工具名");
     const forceCompleteTool = plannerToolset.tools.find((tool) => tool.name === "force_complete_task")!;
     ok(JSON.stringify(forceCompleteTool.parameters).includes('"task_id"'), "Planner force_complete_task schema 必须包含 task_id");
+    for (const name of ["force_complete_task", "task_delete"]) {
+      const schema = plannerToolset.tools.find((tool) => tool.name === name)!.parameters as {
+        properties: { reason: { maxLength?: number } }; required?: string[];
+      };
+      equal(schema.properties.reason.maxLength, 500, `${name} reason 最长500字符`);
+      ok(schema.required?.includes("reason"), `${name} reason 必填`);
+    }
     equal(forceCompleteTool.executionMode, "sequential", "force_complete_task 与同批其他 Planner 决策按声明顺序执行");
     const workerComplete = makeWorkerTools(a.challenge_id, 1).find((tool) => tool.name === "complete_task")!;
     ok(!JSON.stringify(workerComplete.parameters).includes('"task_id"'), "Worker complete_task 仍不得接受 task_id");
     ok(!makePlannerTools(a.challenge_id, { interrupted: true }).tools.some((tool) => tool.name === "force_complete_task"), "中断收尾 Planner 不得暴露 force_complete_task");
-    ok(aPlanner.includes("force_complete_task(task_id)") && aPlanner.includes("强制完成会保留已有 fact/finding") && aPlanner.includes("不与 Planner 其他决策工具互斥") && aPlanner.includes("停止本题对应实例"), "Planner 提示词包含强制完成边界、非互斥语义与实例停止要求");
+    ok(aPlanner.includes("force_complete_task(task_id, reason)") && aPlanner.includes("强制完成会保留已有 fact/finding") && aPlanner.includes("不与 Planner 其他决策工具互斥") && aPlanner.includes("停止本题对应实例"), "Planner 提示词包含强制完成边界、非互斥语义与实例停止要求");
     ok(aWorker.includes("停止本题对应实例") && aWorker.includes("不能代替 `complete_task()`"), "Worker 提示词强调解题成功后停止本题实例");
     const managerToolNames = makeManagerTools().tools.map((tool) => tool.name);
     equal(managerToolNames.join(","), "start_contest,publish_challenges,finish_challenge_publication", "Manager 使用增量发布与明确收尾工具");
@@ -161,11 +175,16 @@ async function main(): Promise<void> {
     await rejects(() => getFactDetail(a.challenge_id, "B-ONLY"), /本题未找到/, "详情查询不能全局回退");
 
     console.log("[selftest] 4. task_delete 边界、全局 ID 高水位与并发分配");
-    await rejects(() => deleteTask(a.challenge_id, bTask.task_id), /不存在/, "不能跨题删除任务");
-    await rejects(() => deleteTask(a.challenge_id, aTask.task_id), /fact/, "有 fact 的任务不能删除");
+    await rejects(() => deleteTask(a.challenge_id, bTask.task_id, "跨题删除应拒绝"), /不存在/, "不能跨题删除任务");
+    await rejects(() => deleteTask(a.challenge_id, aTask.task_id, "带证据删除应拒绝"), /fact/, "有 fact 的任务不能删除");
     const empty = await insertTask(a.challenge_id, "EMPTY-DELETE", "临时任务");
-    await deleteTask(a.challenge_id, empty.task_id);
+    await rejects(() => deleteTask(a.challenge_id, empty.task_id, "   "), /reason/, "纯空白治理原因必须拒绝");
+    await deleteTask(a.challenge_id, empty.task_id, "  EMPTY-DELETE-REASON  ");
     equal(await getTask(empty.task_id), null, "空未完成任务可删除");
+    const deletedRecord = (await getTaskGovernance(a.challenge_id)).find((row) => row.task_id === empty.task_id);
+    equal(deletedRecord?.reason, "EMPTY-DELETE-REASON", "删除原因规范化后入库");
+    equal(deletedRecord?.task_before.task, "EMPTY-DELETE", "删除审计保留治理前任务");
+    equal(deletedRecord?.task_after, null, "删除审计 after 为 null");
     const concurrent = await Promise.all(Array.from({ length: 10 }, (_, i) => insertTask(a.challenge_id, `CONCURRENT-${i}`, "并发ID测试")));
     equal(new Set(concurrent.map((row) => row.task_id)).size, 10, "并发 task_id 不重复");
     ok(Math.min(...concurrent.map((row) => row.task_id)) > empty.task_id, "删除最大任务后也不复用 ID");
@@ -173,17 +192,29 @@ async function main(): Promise<void> {
     console.log("[selftest] 4b. Planner 强制完成、幂等、互斥与 Worker 执行锁协作");
     const direct = await insertTask(a.challenge_id, "FORCE-DIRECT", "无 Worker 直接强制完成");
     await writeFinding(a.challenge_id, direct.task_id, "FORCE-DIRECT-ORIGINAL");
-    const directResult = await completeTaskByRequester(a.challenge_id, direct.task_id, "planner");
+    const directResult = await completeTaskByRequester(a.challenge_id, direct.task_id, "planner", "FORCE-DIRECT-REASON");
     equal(directResult.stoppedWorker, false, "无 Worker 时无需停止");
     equal(directResult.alreadyComplete, false, "首次强制完成是实际状态变更");
     equal((await getTask(direct.task_id))?.finding, "[FORCE-DIRECT-ORIGINAL]", "强制完成保留原 finding");
-    const idempotent = await completeTaskByRequester(a.challenge_id, direct.task_id, "planner");
+    const idempotent = await completeTaskByRequester(a.challenge_id, direct.task_id, "planner", "FORCE-IDEMPOTENT-REASON");
     equal(idempotent.alreadyComplete, true, "已完成任务幂等返回");
     equal((await getTask(direct.task_id))?.finding, "[FORCE-DIRECT-ORIGINAL]", "幂等完成不改写 finding");
-    await rejects(() => completeTaskByRequester(b.challenge_id, direct.task_id, "planner"), /不存在/, "不能跨题强制完成");
-    await rejects(() => completeTaskByRequester(a.challenge_id, 999999, "planner"), /不存在/, "不存在任务必须拒绝");
+    const directRecords = (await getTaskGovernance(a.challenge_id)).filter((row) => row.task_id === direct.task_id);
+    equal(directRecords.length, 2, "实际完成与幂等完成分别审计");
+    equal(directRecords[0]?.task_before.is_complete, 0, "首次强制完成 before 未完成");
+    equal(directRecords[0]?.task_after?.is_complete, 1, "首次强制完成 after 已完成");
+    equal(directRecords[1]?.task_before.is_complete, 1, "幂等完成 before 已完成");
+    equal(directRecords[1]?.task_after?.is_complete, 1, "幂等完成 after 已完成");
+    deepEqual(directRecords[1]?.task_after, directRecords[1]?.task_before, "幂等完成前后业务快照一致");
     await rejects(
-      () => completeTaskByRequester(a.challenge_id, direct.task_id, "worker" as unknown as "planner"),
+      () => completeTaskByRequester(a.challenge_id, direct.task_id, "planner", "R".repeat(501)),
+      /reason 不能超过/,
+      "超长治理原因必须拒绝"
+    );
+    await rejects(() => completeTaskByRequester(b.challenge_id, direct.task_id, "planner", "跨题强制完成应拒绝"), /不存在/, "不能跨题强制完成");
+    await rejects(() => completeTaskByRequester(a.challenge_id, 999999, "planner", "不存在任务应拒绝"), /不存在/, "不存在任务必须拒绝");
+    await rejects(
+      () => completeTaskByRequester(a.challenge_id, direct.task_id, "worker" as unknown as "planner", "非法角色应拒绝"),
       /只允许 planner/,
       "Worker/其他角色不能调用治理版强制完成"
     );
@@ -193,7 +224,7 @@ async function main(): Promise<void> {
     await writeFinding(a.challenge_id, lockedTask.task_id, "FORCE-LOCKED-FINDING");
     const workerLock = await acquireTaskExecutionLock(lockedTask.task_id);
     ok(workerLock, "测试夹具持有模拟 Worker 执行锁");
-    const pendingCompletion = completeTaskByRequester(a.challenge_id, lockedTask.task_id, "planner");
+    const pendingCompletion = completeTaskByRequester(a.challenge_id, lockedTask.task_id, "planner", "FORCE-LOCKED-REASON");
     const requestDeadline = Date.now() + 3_000;
     while (!(await getTaskCompletionRequestedIds()).includes(lockedTask.task_id) && Date.now() < requestDeadline) {
       await new Promise((resolve) => setTimeout(resolve, 25));
@@ -201,11 +232,12 @@ async function main(): Promise<void> {
     ok((await getTaskCompletionRequestedIds()).includes(lockedTask.task_id), "锁被占用时登记强制完成请求");
     ok((await getPendingTaskCompletionStopIds()).includes(lockedTask.task_id), "强制完成请求等待编排器停止确认");
     equal(await getTaskForExecution(lockedTask.task_id), null, "强制完成请求期间禁止重新分发");
-    await rejects(() => deleteTask(a.challenge_id, lockedTask.task_id), /强制完成请求/, "强制完成期间禁止同时删除");
+    await rejects(() => deleteTask(a.challenge_id, lockedTask.task_id, "治理互斥应拒绝"), /强制完成请求/, "强制完成期间禁止同时删除");
     await rejects(() => forceComplete(lockedTask.task_id, "RACE-SHOULD-NOT-WRITE"), /强制完成请求/, "异常补完成不得覆盖强制完成请求");
     equal((await getTask(lockedTask.task_id))?.finding, "[FORCE-LOCKED-FINDING]", "治理竞态不得追加异常 finding");
     await new Promise((resolve) => setTimeout(resolve, 300));
     equal((await getTask(lockedTask.task_id))?.is_complete, 0, "Worker 停止确认前不得提前完成");
+    equal((await getTaskGovernance(a.challenge_id)).filter((row) => row.task_id === lockedTask.task_id).length, 0, "停止确认前不得出现治理记录");
     await releaseTaskExecutionLock(workerLock, lockedTask.task_id);
     await markTaskCompletionStopped(lockedTask.task_id);
     const stoppedResult = await pendingCompletion;
@@ -220,17 +252,89 @@ async function main(): Promise<void> {
     const deleteFirst = await insertTask(a.challenge_id, "DELETE-BEFORE-COMPLETE", "验证治理互斥");
     const deleteLock = await acquireTaskExecutionLock(deleteFirst.task_id);
     ok(deleteLock, "测试夹具持有删除路径执行锁");
-    const pendingDelete = deleteTask(a.challenge_id, deleteFirst.task_id);
+    const pendingDelete = deleteTask(a.challenge_id, deleteFirst.task_id, "DELETE-LOCKED-REASON");
     const deleteDeadline = Date.now() + 3_000;
     while (!(await getTaskDeletionRequestedIds()).includes(deleteFirst.task_id) && Date.now() < deleteDeadline) {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     ok((await getPendingTaskDeletionStopIds()).includes(deleteFirst.task_id), "测试夹具登记删除请求");
-    await rejects(() => completeTaskByRequester(a.challenge_id, deleteFirst.task_id, "planner"), /删除请求/, "删除期间禁止同时强制完成");
+    await rejects(() => completeTaskByRequester(a.challenge_id, deleteFirst.task_id, "planner", "治理互斥应拒绝"), /删除请求/, "删除期间禁止同时强制完成");
     await releaseTaskExecutionLock(deleteLock, deleteFirst.task_id);
     await markTaskDeletionStopped(deleteFirst.task_id);
     await pendingDelete;
     equal(await getTask(deleteFirst.task_id), null, "互斥测试后删除流程仍可正常收尾");
+
+    // 已完成任务在执行锁最初不可用时，仍需走持锁审计，不能从快速分支漏记。
+    const contendedIdempotentLock = await acquireTaskExecutionLock(direct.task_id);
+    ok(contendedIdempotentLock, "测试夹具持有已完成任务的执行锁");
+    const contendedIdempotent = completeTaskByRequester(a.challenge_id, direct.task_id, "planner", "FORCE-CONTENDED-IDEMPOTENT-REASON");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    equal((await getTaskGovernance(a.challenge_id)).filter((row) => row.task_id === direct.task_id).length, 2, "取得执行锁前不提交幂等审计");
+    await releaseTaskExecutionLock(contendedIdempotentLock, direct.task_id);
+    const contendedResult = await contendedIdempotent;
+    equal(contendedResult.alreadyComplete, true, "锁竞争后的快速幂等路径仍返回真实状态");
+    equal((await getTaskGovernance(a.challenge_id)).filter((row) => row.task_id === direct.task_id).length, 3, "快速幂等路径不绕过审计");
+
+    // 两个并发请求使用各自原因；实际状态转换一次，成功调用各留一条记录。
+    const concurrentGovernanceTask = await insertTask(a.challenge_id, "FORCE-CONCURRENT", "并发强制完成审计");
+    const concurrentGovernanceLock = await acquireTaskExecutionLock(concurrentGovernanceTask.task_id);
+    ok(concurrentGovernanceLock, "测试夹具持有并发治理任务执行锁");
+    const concurrentFirst = completeTaskByRequester(a.challenge_id, concurrentGovernanceTask.task_id, "planner", "FORCE-CONCURRENT-FIRST");
+    const concurrentSecond = completeTaskByRequester(a.challenge_id, concurrentGovernanceTask.task_id, "planner", "FORCE-CONCURRENT-SECOND");
+    const concurrentDeadline = Date.now() + 3_000;
+    while (!(await getTaskCompletionRequestedIds()).includes(concurrentGovernanceTask.task_id) && Date.now() < concurrentDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    equal((await getTaskGovernance(a.challenge_id)).filter((row) => row.task_id === concurrentGovernanceTask.task_id).length, 0, "并发停止确认前无审计记录");
+    await releaseTaskExecutionLock(concurrentGovernanceLock, concurrentGovernanceTask.task_id);
+    await markTaskCompletionStopped(concurrentGovernanceTask.task_id);
+    await Promise.all([concurrentFirst, concurrentSecond]);
+    const concurrentRecords = (await getTaskGovernance(a.challenge_id)).filter((row) => row.task_id === concurrentGovernanceTask.task_id);
+    equal(concurrentRecords.length, 2, "两个并发成功调用均记录");
+    deepEqual(concurrentRecords.map((row) => row.reason).sort(), ["FORCE-CONCURRENT-FIRST", "FORCE-CONCURRENT-SECOND"], "并发记录保留各自 reason");
+    equal(concurrentRecords.filter((row) => row.task_before.is_complete === 0 && row.task_after?.is_complete === 1).length, 1, "并发治理只有一次实际状态转换");
+    equal(concurrentRecords.filter((row) => row.task_before.is_complete === 1 && row.task_after?.is_complete === 1).length, 1, "另一并发成功调用记录幂等快照");
+
+    // 审计插入失败必须回滚 task 删除/完成，而不是留下半提交状态。
+    const auditDelete = await insertTask(a.challenge_id, "AUDIT-ROLLBACK-DELETE", "审计失败回滚");
+    const auditComplete = await insertTask(a.challenge_id, "AUDIT-ROLLBACK-COMPLETE", "审计失败回滚");
+    await pool.query(`CREATE OR REPLACE FUNCTION selftest_reject_task_governance() RETURNS trigger AS $$
+      BEGIN RAISE EXCEPTION 'SELFTEST_AUDIT_INSERT_FAILURE'; END;
+    $$ LANGUAGE plpgsql`);
+    await pool.query("DROP TRIGGER IF EXISTS selftest_reject_task_governance ON task_governance");
+    await pool.query("CREATE TRIGGER selftest_reject_task_governance BEFORE INSERT ON task_governance FOR EACH ROW EXECUTE FUNCTION selftest_reject_task_governance()");
+    try {
+      await rejects(() => deleteTask(a.challenge_id, auditDelete.task_id, "AUDIT-ROLLBACK-DELETE"), /SELFTEST_AUDIT_INSERT_FAILURE/, "删除审计失败必须报错");
+      await rejects(() => completeTaskByRequester(a.challenge_id, auditComplete.task_id, "planner", "AUDIT-ROLLBACK-COMPLETE"), /SELFTEST_AUDIT_INSERT_FAILURE/, "完成审计失败必须报错");
+      equal((await getTask(auditDelete.task_id))?.is_complete, 0, "删除审计失败回滚 task 删除");
+      equal((await getTask(auditComplete.task_id))?.is_complete, 0, "完成审计失败回滚 task 更新");
+      equal((await getTaskGovernance(a.challenge_id)).filter((row) => [auditDelete.task_id, auditComplete.task_id].includes(row.task_id)).length, 0, "审计失败不留部分记录");
+    } finally {
+      await pool.query("DROP TRIGGER IF EXISTS selftest_reject_task_governance ON task_governance");
+      await pool.query("DROP FUNCTION IF EXISTS selftest_reject_task_governance()");
+    }
+    await deleteTask(a.challenge_id, auditDelete.task_id, "AUDIT-ROLLBACK-DELETE-RECOVERED");
+    await completeTaskByRequester(a.challenge_id, auditComplete.task_id, "planner", "AUDIT-ROLLBACK-COMPLETE-RECOVERED");
+
+    // 普通 Worker 完成与编排器异常补完成不属于 Planner 主动治理。
+    const ordinaryComplete = await insertTask(a.challenge_id, "ORDINARY-COMPLETE", "普通完成不审计");
+    await completeTask(a.challenge_id, ordinaryComplete.task_id);
+    const abnormalComplete = await insertTask(a.challenge_id, "ABNORMAL-COMPLETE", "异常补完成不审计");
+    await forceComplete(abnormalComplete.task_id, "普通异常补完成");
+    equal((await getTaskGovernance(a.challenge_id)).filter((row) => [ordinaryComplete.task_id, abnormalComplete.task_id].includes(row.task_id)).length, 0, "普通/异常补完成不写 Planner 治理表");
+
+    // 本题渲染按闭包 ID 隔离，Worker 快照不包含治理区块。
+    const bDeleted = await insertTask(b.challenge_id, "B-GOVERNANCE-UNIQUE", "B 题治理隔离");
+    await deleteTask(b.challenge_id, bDeleted.task_id, "B-GOVERNANCE-REASON-UNIQUE");
+    const aGovernanceSnapshot = await renderTaskGovernanceSnapshot(a.challenge_id);
+    const bGovernanceSnapshot = await renderTaskGovernanceSnapshot(b.challenge_id);
+    ok(aGovernanceSnapshot.includes("EMPTY-DELETE-REASON") && !aGovernanceSnapshot.includes("B-GOVERNANCE-REASON-UNIQUE"), "A 只渲染本题治理历史");
+    ok(bGovernanceSnapshot.includes("B-GOVERNANCE-REASON-UNIQUE") && !bGovernanceSnapshot.includes("EMPTY-DELETE-REASON"), "B 只渲染本题治理历史");
+    ok(!(await renderTaskSnapshot(a.challenge_id, "worker")).includes("EMPTY-DELETE-REASON"), "Worker 原快照不包含治理历史");
+    const governanceIds = (await getTaskGovernance(a.challenge_id)).map((row) => row.governance_id);
+    deepEqual(governanceIds, [...governanceIds].sort((x, y) => x - y), "治理记录按 governance_id 稳定升序");
+    ok(governanceIds.every((id) => Number.isInteger(id) && id > 0), "治理记录 ID 均为正整数");
 
     console.log("[selftest] 5. 单题报告只结束本题并激活下一题");
     await rejects(() => generateReport(a.challenge_id, "过早"), /未完成任务/, "有未完成任务不能终态");
@@ -254,6 +358,11 @@ async function main(): Promise<void> {
     ok(summaryBody.includes(path.relative(config.root, aReport.file)) && summaryBody.includes(path.relative(config.root, bReport.file)), "汇总包含各题报告索引");
 
     console.log("[selftest] 6. 目录式历史隔离、损坏拒绝与并发重排");
+    const expectedGovernance = (await getTaskGovernance(a.challenge_id)).map((row) => ({
+      ...row,
+      created_at: row.created_at.toISOString(),
+    }));
+    ok(expectedGovernance.some((row) => row.task_id === empty.task_id && row.task_after === null), "导出前包含已删除任务治理记录");
     const historyDir = await exportDatabaseHistory();
     const manifest = JSON.parse(fs.readFileSync(path.join(historyDir, "manifest.json"), "utf8")) as { challenges: unknown[]; last_task_id: number };
     equal(manifest.challenges.length, 4, "manifest 索引全部赛题");
@@ -261,10 +370,49 @@ async function main(): Promise<void> {
     ok(!manifestRaw.includes("A-TASK-UNIQUE") && !manifestRaw.includes("A-FINDING-UNIQUE"), "manifest 不含任务正文");
     const aHistoryRaw = fs.readFileSync(path.join(historyDir, `challenge-${a.challenge_id}.json`), "utf8");
     ok(aHistoryRaw.includes("A-FINDING-UNIQUE") && !aHistoryRaw.includes("B-FINDING-UNIQUE"), "每题历史文件隔离");
+    ok(aHistoryRaw.includes("EMPTY-DELETE-REASON") && !aHistoryRaw.includes("B-GOVERNANCE-REASON-UNIQUE"), "治理历史按 Challenge 分题导出");
     await resetRunState();
     config.ctfPlannerConcurrency = 1;
     await restoreDatabaseHistory(historyDir);
     equal((await getChallenges()).length, 4, "恢复全部 Challenge");
+    const restoredGovernance = (await getTaskGovernance(a.challenge_id)).map((row) => ({
+      ...row,
+      created_at: row.created_at.toISOString(),
+    }));
+    deepEqual(restoredGovernance, expectedGovernance, "历史往返保留治理 ID、created_at、reason 与前后 JSON");
+    const maxGovernanceResult = await pool.query<{ max: number | null }>("SELECT MAX(governance_id)::int AS max FROM task_governance");
+    const maxGovernanceId = Number(maxGovernanceResult.rows[0]?.max ?? 0);
+    const nextGovernanceId = await pool.query<{ next_id: string }>("SELECT nextval(pg_get_serial_sequence('task_governance','governance_id'))::text AS next_id");
+    equal(Number(nextGovernanceId.rows[0]?.next_id), maxGovernanceId + 1, "恢复后治理 sequence 不复用历史 ID");
+
+    const corruptGovernance = `${historyDir}-governance-corrupt`;
+    fs.cpSync(historyDir, corruptGovernance, { recursive: true });
+    const corruptGovernanceFile = path.join(corruptGovernance, `challenge-${a.challenge_id}.json`);
+    const corruptGovernanceJson = JSON.parse(fs.readFileSync(corruptGovernanceFile, "utf8")) as {
+      governance: Array<{ task_before: { task_id: number } }>;
+    };
+    corruptGovernanceJson.governance[0]!.task_before.task_id++;
+    fs.writeFileSync(corruptGovernanceFile, JSON.stringify(corruptGovernanceJson));
+    await rejects(() => restoreDatabaseHistory(corruptGovernance), /governance/, "嵌套 task_id 串任务的治理历史必须拒绝");
+    equal((await getChallenges()).length, 4, "损坏治理历史不能造成部分恢复");
+    fs.rmSync(corruptGovernance, { recursive: true, force: true });
+
+    const oldV2Governance = `${historyDir}-old-v2-governance`;
+    fs.cpSync(historyDir, oldV2Governance, { recursive: true });
+    const oldV2Manifest = JSON.parse(fs.readFileSync(path.join(oldV2Governance, "manifest.json"), "utf8")) as {
+      challenges: Array<{ file: string }>;
+    };
+    for (const entry of oldV2Manifest.challenges) {
+      const file = path.join(oldV2Governance, entry.file);
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { governance?: unknown[] };
+      delete parsed.governance;
+      fs.writeFileSync(file, JSON.stringify(parsed));
+    }
+    await restoreDatabaseHistory(oldV2Governance);
+    equal((await getTaskGovernance(a.challenge_id)).length, 0, "旧 v2 缺少 governance 时恢复为空历史");
+    const firstEmptyGovernanceId = await pool.query<{ next_id: string }>("SELECT nextval(pg_get_serial_sequence('task_governance','governance_id'))::text AS next_id");
+    equal(Number(firstEmptyGovernanceId.rows[0]?.next_id), 1, "空治理历史恢复后 sequence 从1开始");
+    fs.rmSync(oldV2Governance, { recursive: true, force: true });
 
     const activeHistorySetup = await setupContest(["H-A", "H-B", "H-C"]);
     config.ctfPlannerConcurrency = 3;
@@ -308,6 +456,7 @@ async function main(): Promise<void> {
     equal(legacySummary.taskCount, 1, "旧历史恢复任务");
     equal((await getChallenges())[0]?.name, "legacy", "旧历史转为 legacy Challenge");
     equal((await getAllTasks())[0]?.challenge_id, 1, "旧任务回填 challenge_id");
+    equal((await getTaskGovernance(1)).length, 0, "v1 历史转换为空治理历史");
     equal((await insertTask(1, "AFTER-LEGACY", "高水位"))?.task_id, 8, "旧历史缺高水位时按最大 task_id 续增");
     fs.rmSync(legacyFile, { force: true });
 
@@ -462,6 +611,9 @@ async function main(): Promise<void> {
     equal(fs.existsSync(workspace), false, "重置删除历史工作区");
     equal(fs.existsSync(path.join(config.promptsGeneratedDir, "challenges")), false, "重置删除分题动态提示词");
     equal((await getChallenges()).length, 0, "重置清空 Challenge");
+    equal((await pool.query<{ n: string }>("SELECT COUNT(*)::text AS n FROM task_governance")).rows[0]?.n, "0", "重置清空治理历史");
+    const resetGovernanceId = await pool.query<{ next_id: string }>("SELECT nextval(pg_get_serial_sequence('task_governance','governance_id'))::text AS next_id");
+    equal(Number(resetGovernanceId.rows[0]?.next_id), 1, "全新运行重置治理 identity");
 
     console.log(`\nSELFTEST OK · ${assertions} assertions`);
   } finally {

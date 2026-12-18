@@ -47,6 +47,29 @@ export interface TaskRow {
   finding: string | null;
 }
 
+export interface GovernedTaskSnapshot {
+  task_id: number;
+  challenge_id: number;
+  is_complete: 0 | 1;
+  task: string;
+  note: string;
+  fact: string | null;
+  finding: string | null;
+}
+
+export type TaskGovernanceType = "force_complete_task" | "task_delete";
+
+export interface TaskGovernanceRow {
+  governance_id: number;
+  challenge_id: number;
+  task_id: number;
+  governance_type: TaskGovernanceType;
+  task_before: GovernedTaskSnapshot;
+  task_after: GovernedTaskSnapshot | null;
+  reason: string;
+  created_at: Date;
+}
+
 export interface DetailRow {
   challenge_id: number;
   fact: string;
@@ -229,6 +252,26 @@ export async function initSchema(): Promise<void> {
   await pool.query(`ALTER TABLE detail2 DROP CONSTRAINT IF EXISTS detail2_pkey`);
   await pool.query(`ALTER TABLE detail2 ADD CONSTRAINT detail2_pkey PRIMARY KEY (challenge_id, finding)`);
 
+  // Planner 治理审计独立于 task 生命周期：删除 task 后仍保留前后快照与原因。
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS task_governance (
+      governance_id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+      challenge_id INTEGER NOT NULL REFERENCES challenge(challenge_id) ON DELETE CASCADE,
+      task_id INTEGER NOT NULL,
+      governance_type TEXT NOT NULL CHECK (governance_type IN ('force_complete_task', 'task_delete')),
+      task_before JSONB NOT NULL,
+      task_after JSONB,
+      reason TEXT NOT NULL CHECK (length(btrim(reason)) BETWEEN 1 AND 500),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      CHECK (
+        (governance_type = 'task_delete' AND task_after IS NULL)
+        OR
+        (governance_type = 'force_complete_task' AND task_after IS NOT NULL)
+      )
+    )
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS task_governance_challenge_idx ON task_governance (challenge_id, governance_id)`);
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS task_id_state (
       id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
@@ -310,6 +353,15 @@ export async function getAllTasks(challengeId?: number): Promise<TaskRow[]> {
     `SELECT task_id, challenge_id, is_complete, task, note, fact, finding
      FROM task ${challengeId === undefined ? "" : "WHERE challenge_id = $1"} ORDER BY task_id ASC`,
     challengeId === undefined ? [] : [challengeId]
+  );
+  return rows;
+}
+
+export async function getTaskGovernance(challengeId: number): Promise<TaskGovernanceRow[]> {
+  const { rows } = await pool.query<TaskGovernanceRow>(
+    `SELECT governance_id, challenge_id, task_id, governance_type, task_before, task_after, reason, created_at
+     FROM task_governance WHERE challenge_id = $1 ORDER BY governance_id ASC`,
+    [challengeId]
   );
   return rows;
 }

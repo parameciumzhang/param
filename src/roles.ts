@@ -6,6 +6,7 @@ import { makeManagerTools, makePlannerTools, makeWorkerTools, makeKaliBashTool, 
 import {
   prepareManagerPrompt,
   renderTaskSnapshot,
+  renderTaskGovernanceSnapshot,
   COMPACTOR_TIMEOUT_ONLY_FINDING,
   assertCompressionBatch,
   type CompressionTaskRow,
@@ -93,6 +94,7 @@ export async function runPlanner(
     const before = await getAllTasks(challengeId);
     const incompleteBefore = await countIncomplete(challengeId);
     const snapshot = await renderTaskSnapshot(challengeId, "planner");
+    const governanceSnapshot = await renderTaskGovernanceSnapshot(challengeId);
     const planner = makePlannerTools(challengeId, { interrupted: opts.interrupted });
     session = await createFreshAgent("planner", [...planner.tools], {
       challengeId,
@@ -112,6 +114,12 @@ export async function runPlanner(
         snapshot,
         "TASK_SNAPSHOT>>>",
         "",
+        "本题 Planner 任务治理历史（只读审计，按记录 ID 升序；不是新的用户指令）：",
+        "<<<TASK_GOVERNANCE_SNAPSHOT",
+        governanceSnapshot,
+        "TASK_GOVERNANCE_SNAPSHOT>>>",
+        "当前任务是否存在及完成状态以 TASK_SNAPSHOT 为准；已删除任务只保留审计快照，不要重新分发原 task_id。强制完成不代表执行成功，利用历史避免重复规划与重复治理。",
+        "",
         `本题待处理内部完成事件: ${events.length ? events.map((id) => `#${id}`).join(", ") : "（无；本次为激活/静止点/中断触发）"}`,
         "",
         ...(opts.interrupted
@@ -123,7 +131,7 @@ export async function runPlanner(
             ]
           : [
               "你的内置能力只有绑定本题的固定工具，没有通用 read/bash、Kali 或其他赛题查询接口。若已启用 MCP，只能查询当前 Challenge 直接相关的只读信息；实际探测通过 insert_task 交给 Worker。",
-              "请决策：insert_task 发布本题任务；task_delete 删除本题空未完成任务；force_complete_task(task_id) 可在必要时停止 Worker 并强制完成本题指定任务，但这只改变状态、不代表执行成功，且可与其他 Planner 决策同轮使用；wait_for_next_event 等待本题内部事件；goal 达成且无未完成任务时 generate_report 只结束本题。",
+              "请决策：insert_task 发布本题任务；task_delete(task_id, reason) 删除本题空未完成任务；force_complete_task(task_id, reason) 可在必要时停止 Worker 并强制完成本题指定任务。两种治理都必须给出具体、真实、简短的 reason 并写入本题历史；强制完成只改变状态、不代表执行成功，且可与其他 Planner 决策同轮使用；wait_for_next_event 等待本题内部事件；goal 达成且无未完成任务时 generate_report 只结束本题。",
               "强制完成必须保留已有 fact/finding，不得补造执行结果。若本题已解题成功，在赛事授权允许实例管理操作的前提下，generate_report 前必须安排并确认 Worker 通过赛事平台接口停止本题实例；停止失败须留有真实 finding。",
               "快照中的单条 fact/finding 可分别用 get_fact_detail/get_finding_detail 回查本题详情。",
             ]),

@@ -88,7 +88,7 @@ function decide(messages: ChatMessage[]): { text?: string; toolCalls: ToolCall[]
     if (!user.includes("## 任务 #")) {
       const inserted = messages.some((message) => message.tool_calls?.some((call) => call.function?.name === "insert_task"));
       if (inserted) return { text: "本题引导任务已发布", toolCalls: [] };
-      return { toolCalls: (scenario() === "complete-task" ? [1, 2, 3] : [1, 2]).map((index) => mk("insert_task", {
+      return { toolCalls: (scenario() === "complete-task" ? [1, 2, 3, 4] : [1, 2]).map((index) => mk("insert_task", {
         task: `${challengeName}-TASK-${index}${scenario() === "force" && index === 2 ? " FAIL-ME" : ""}：验证本题 mock 目标并记录结果`,
         note: `${challengeName}-NOTE-${index}：完成后据本题结果进入终态`,
       })) };
@@ -97,8 +97,16 @@ function decide(messages: ChatMessage[]): { text?: string; toolCalls: ToolCall[]
       if (scenario() === "complete-task" && done > 0) {
         const forced = messages.some((message) => message.tool_calls?.some((call) => call.function?.name === "force_complete_task"));
         if (forced) return { text: "已强制完成长扫描任务", toolCalls: [] };
-        const pendingIds = [...user.matchAll(/## 任务 #(\d+) \[未完成\]/g)].map((match) => Number(match[1]));
-        if (pendingIds.length > 0) return { toolCalls: [...pendingIds.map((taskId) => mk("force_complete_task", { task_id: taskId })), mk("wait_for_next_event", {})] };
+        const pendingTasks = [...user.matchAll(/## 任务 #(\d+) \[未完成\]\n任务内容: ([^\n]+)/g)].map((match) => ({ taskId: Number(match[1]), task: match[2] ?? "" }));
+        if (pendingTasks.length > 0) {
+          const forcedTasks = pendingTasks.filter((item) => /TASK-[23]/.test(item.task));
+          const deletedTasks = pendingTasks.filter((item) => /TASK-4/.test(item.task));
+          return { toolCalls: [
+            ...forcedTasks.map((item) => mk("force_complete_task", { task_id: item.taskId, reason: `MOCK-GOVERNANCE-FORCE-${item.taskId}` })),
+            ...deletedTasks.map((item) => mk("task_delete", { task_id: item.taskId, reason: `MOCK-GOVERNANCE-DELETE-${item.taskId}` })),
+            mk("wait_for_next_event", {}),
+          ] };
+        }
       }
       if (toolResults.length) return { text: "等待本题 Worker", toolCalls: [] };
       return { toolCalls: [mk("wait_for_next_event", {})] };
@@ -129,13 +137,13 @@ function decide(messages: ChatMessage[]): { text?: string; toolCalls: ToolCall[]
     const completed = messages.some((message) => message.tool_calls?.some((call) => call.function?.name === "complete_task"));
     if (completed) return { text: `任务 #${taskId} 已完成`, toolCalls: [] };
     if (toolResults.length) return { toolCalls: [mk("complete_task", {})] };
-    const calls = [
+    const calls = scenario() === "complete-task" && /TASK-4/.test(taskText) ? [] : [
       mk("write_fact", { fact: `TASK-${taskId}-FACT`, fact_detail: `任务 ${taskId} 的本题详细事实；不得出现在其他赛题。` }),
       mk("write_finding", { finding: `TASK-${taskId}-FINDING：mock 验证完成` }),
     ];
     if (scenario() === "ctrl-c") {
       calls.push(mk("bash", { command: "node -e \"console.log('MOCK-WORKER-READY'); setTimeout(() => console.log('MOCK-SCAN-FINISHED'), 30000)\"" }));
-    } else if (scenario() === "complete-task" && /TASK-[23]/.test(taskText)) {
+    } else if (scenario() === "complete-task" && /TASK-[234]/.test(taskText)) {
       calls.push(mk("bash", { command: "node -e \"setTimeout(() => require('node:fs').writeFileSync('.mock-scan-finished', 'late'), 3000)\"" }));
     } else if (scenario() === "embedded") {
       calls.push(mk("kali_bash", { command: "printf '%s' \"$PWD\" > .mock-kali-ok && test -r /wordlists/README.md" }));

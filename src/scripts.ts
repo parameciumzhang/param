@@ -10,7 +10,11 @@ import {
   countIncomplete,
   getContestPublication,
   countUnreadyChallenges,
+  getTaskGovernance,
   type TaskRow,
+  type GovernedTaskSnapshot,
+  type TaskGovernanceType,
+  type TaskGovernanceRow,
   type GoalRow,
   type ChallengeRow,
   type ChallengeStatus,
@@ -38,6 +42,7 @@ export const COMPACTOR_FIRST_TRIGGER = config.compactorFirstTrigger;
 export const COMPACTOR_RETAIN_TASKS = COMPACTOR_FIRST_TRIGGER - COMPACTOR_BATCH_SIZE;
 export const MAX_COMPACTED_TASK_CHARS = 30;
 export const MAX_COMPACTED_FINDING_CHARS = 100;
+export const MAX_GOVERNANCE_REASON_CHARS = 500;
 export const COMPACTOR_TIMEOUT_ONLY_FINDING = `[任务执行异常。原因: 运行超时（${config.workerTimeoutMs}ms）]`;
 
 export type Role = "manager" | "planner" | "worker" | "compactor";
@@ -59,6 +64,85 @@ function assertChallengeId(challengeId: number, caller: string): void {
 
 function assertTaskId(taskId: number, caller: string): void {
   if (!Number.isInteger(taskId) || taskId < 1) throw new Error(`${caller}: 非法 task_id`);
+}
+
+function normalizeGovernanceReason(reason: string, caller: string): string {
+  const normalized = typeof reason === "string" ? reason.trim() : "";
+  if (!normalized) throw new Error(`${caller}: reason 不能为空或纯空白`);
+  if (normalized.length > MAX_GOVERNANCE_REASON_CHARS) {
+    throw new Error(`${caller}: reason 不能超过 ${MAX_GOVERNANCE_REASON_CHARS} 字符`);
+  }
+  return normalized;
+}
+
+const GOVERNED_TASK_SNAPSHOT_KEYS = ["task_id", "challenge_id", "is_complete", "task", "note", "fact", "finding"];
+
+function isGovernedTaskSnapshot(value: unknown): value is GovernedTaskSnapshot {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  if (Object.keys(row).length !== GOVERNED_TASK_SNAPSHOT_KEYS.length ||
+      GOVERNED_TASK_SNAPSHOT_KEYS.some((key) => !Object.hasOwn(row, key))) return false;
+  return Number.isInteger(row.task_id) && Number(row.task_id) > 0 &&
+    Number.isInteger(row.challenge_id) && Number(row.challenge_id) > 0 &&
+    (row.is_complete === 0 || row.is_complete === 1) &&
+    typeof row.task === "string" && typeof row.note === "string" &&
+    (row.fact === null || typeof row.fact === "string") &&
+    (row.finding === null || typeof row.finding === "string");
+}
+
+function toGovernedTaskSnapshot(row: TaskRow): GovernedTaskSnapshot {
+  return {
+    task_id: row.task_id,
+    challenge_id: row.challenge_id,
+    is_complete: row.is_complete === 1 ? 1 : 0,
+    task: row.task,
+    note: row.note,
+    fact: row.fact,
+    finding: row.finding,
+  };
+}
+
+function isTaskGovernanceType(value: unknown): value is TaskGovernanceType {
+  return value === "force_complete_task" || value === "task_delete";
+}
+
+function hasValidGovernanceSnapshots(
+  type: TaskGovernanceType,
+  challengeId: number,
+  taskId: number,
+  before: unknown,
+  after: unknown
+): boolean {
+  if (!isGovernedTaskSnapshot(before) || before.challenge_id !== challengeId || before.task_id !== taskId) return false;
+  if (type === "task_delete") return after === null;
+  if (!isGovernedTaskSnapshot(after) || after.challenge_id !== challengeId || after.task_id !== taskId || after.is_complete !== 1) return false;
+  return after.challenge_id === before.challenge_id && after.task_id === before.task_id &&
+    after.task === before.task && after.note === before.note &&
+    after.fact === before.fact && after.finding === before.finding;
+}
+
+async function insertTaskGovernance(
+  client: PoolClient,
+  input: {
+    challengeId: number;
+    taskId: number;
+    type: TaskGovernanceType;
+    before: GovernedTaskSnapshot;
+    after: GovernedTaskSnapshot | null;
+    reason: string;
+  }
+): Promise<void> {
+  const reason = normalizeGovernanceReason(input.reason, input.type);
+  if (!hasValidGovernanceSnapshots(input.type, input.challengeId, input.taskId, input.before, input.after)) {
+    throw new Error(`${input.type}: 治理前后快照与 Challenge/task 归属或状态不变量不一致`);
+  }
+  await client.query(
+    `INSERT INTO task_governance
+       (challenge_id, task_id, governance_type, task_before, task_after, reason)
+     VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6)`,
+    [input.challengeId, input.taskId, input.type, JSON.stringify(input.before),
+      input.after === null ? null : JSON.stringify(input.after), reason]
+  );
 }
 
 /** 内部兼容的一次性入口；challenge_id 与调度状态均不接受模型输入。 */
@@ -406,6 +490,7 @@ export async function resetRunState(): Promise<void> {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await client.query("DELETE FROM task_governance");
     await client.query("DELETE FROM detail2");
     await client.query("DELETE FROM detail");
     await client.query("DELETE FROM task");
@@ -414,6 +499,7 @@ export async function resetRunState(): Promise<void> {
     await client.query("DELETE FROM goal");
     await client.query("UPDATE task_id_state SET last_task_id = 0 WHERE id = 1");
     await client.query("SELECT setval(pg_get_serial_sequence('challenge', 'challenge_id'), 1, false)");
+    await client.query("SELECT setval(pg_get_serial_sequence('task_governance', 'governance_id'), 1, false)");
     await client.query("COMMIT");
   } catch (e) {
     await client.query("ROLLBACK").catch(() => {});
@@ -675,7 +761,7 @@ function taskDeleteGuardError(row: TaskDeleteGuardRow | undefined, challengeId: 
   return null;
 }
 
-async function deleteTaskWithLock(client: PoolClient, challengeId: number, taskId: number): Promise<void> {
+async function deleteTaskWithLock(client: PoolClient, challengeId: number, taskId: number, reason: string): Promise<void> {
   await client.query("BEGIN");
   try {
     const current = await client.query<TaskDeleteGuardRow>(
@@ -683,7 +769,8 @@ async function deleteTaskWithLock(client: PoolClient, challengeId: number, taskI
        FROM task WHERE task_id = $1 AND challenge_id = $2 FOR UPDATE`,
       [taskId, challengeId]
     );
-    const guard = taskDeleteGuardError(current.rows[0], challengeId, taskId);
+    const row = current.rows[0];
+    const guard = taskDeleteGuardError(row, challengeId, taskId);
     if (guard) {
       await client.query(
         "UPDATE task SET delete_requested_at=NULL, delete_requested_by=NULL, delete_stopped_at=NULL WHERE task_id=$1 AND challenge_id=$2",
@@ -692,7 +779,9 @@ async function deleteTaskWithLock(client: PoolClient, challengeId: number, taskI
       await client.query("COMMIT");
       throw new Error(guard);
     }
+    const before = toGovernedTaskSnapshot(row!);
     await client.query("DELETE FROM task WHERE task_id = $1 AND challenge_id = $2", [taskId, challengeId]);
+    await insertTaskGovernance(client, { challengeId, taskId, type: "task_delete", before, after: null, reason });
     await client.query("COMMIT");
   } catch (e) {
     await client.query("ROLLBACK").catch(() => {});
@@ -718,13 +807,14 @@ async function requestTaskDeletionStop(challengeId: number, taskId: number): Pro
   throw new Error(taskDeleteGuardError(current.rows[0], challengeId, taskId) ?? `task_delete: 任务 #${taskId} 当前不可删除`);
 }
 
-export async function deleteTask(challengeId: number, taskId: number): Promise<TaskDeleteResult> {
+export async function deleteTask(challengeId: number, taskId: number, reason: string): Promise<TaskDeleteResult> {
   assertChallengeId(challengeId, "task_delete");
   assertTaskId(taskId, "task_delete");
+  const normalizedReason = normalizeGovernanceReason(reason, "task_delete");
   const immediate = await acquireTaskExecutionLock(taskId);
   if (immediate) {
     try {
-      await deleteTaskWithLock(immediate, challengeId, taskId);
+      await deleteTaskWithLock(immediate, challengeId, taskId, normalizedReason);
       return { taskId, stoppedWorker: false };
     } finally {
       await releaseTaskExecutionLock(immediate, taskId);
@@ -742,7 +832,7 @@ export async function deleteTask(challengeId: number, taskId: number): Promise<T
       const stopped = await acquireTaskExecutionLock(taskId);
       if (stopped) {
         try {
-          await deleteTaskWithLock(stopped, challengeId, taskId);
+          await deleteTaskWithLock(stopped, challengeId, taskId, normalizedReason);
           return { taskId, stoppedWorker: true };
         } finally {
           await releaseTaskExecutionLock(stopped, taskId);
@@ -775,11 +865,12 @@ function taskCompletionGuardError(row: TaskCompletionGuardRow | undefined, chall
   return null;
 }
 
-/** 持有任务执行锁时复查归属与治理状态；只推进未完成行，已有 fact/finding 原样保留。 */
+/** 持有任务执行锁时复查归属与治理状态；实际变更和审计在同一事务提交，幂等成功也记录。 */
 async function completeTaskWithLock(
   client: PoolClient,
   challengeId: number,
-  taskId: number
+  taskId: number,
+  reason: string
 ): Promise<{ alreadyComplete: boolean }> {
   await client.query("BEGIN");
   try {
@@ -792,14 +883,25 @@ async function completeTaskWithLock(
     const row = current.rows[0];
     const guard = taskCompletionGuardError(row, challengeId, taskId);
     if (guard) throw new Error(guard);
-    const alreadyComplete = row!.is_complete === 1;
-    await client.query(
+    const before = toGovernedTaskSnapshot(row!);
+    const alreadyComplete = before.is_complete === 1;
+    const updated = await client.query<TaskRow>(
       `UPDATE task SET is_complete=1,
          complete_requested_at=NULL, complete_requested_by=NULL, complete_stopped_at=NULL,
          updated_at=CASE WHEN is_complete=0 THEN now() ELSE updated_at END
-       WHERE task_id=$1 AND challenge_id=$2`,
+       WHERE task_id=$1 AND challenge_id=$2
+       RETURNING task_id, challenge_id, is_complete, task, note, fact, finding`,
       [taskId, challengeId]
     );
+    if (!updated.rows[0]) throw new Error(`force_complete_task: 任务 #${taskId} 最终更新失败`);
+    await insertTaskGovernance(client, {
+      challengeId,
+      taskId,
+      type: "force_complete_task",
+      before,
+      after: toGovernedTaskSnapshot(updated.rows[0]),
+      reason,
+    });
     await client.query("COMMIT");
     return { alreadyComplete };
   } catch (e) {
@@ -844,26 +946,35 @@ async function requestTaskCompletionStop(
 export async function completeTaskByRequester(
   challengeId: number,
   taskId: number,
-  requester: TaskCompletionRequester
+  requester: TaskCompletionRequester,
+  reason: string
 ): Promise<TaskCompletionResult> {
   assertChallengeId(challengeId, "force_complete_task");
   assertTaskId(taskId, "force_complete_task");
   if (requester !== "planner") throw new Error("force_complete_task: 当前多赛题架构只允许 planner 强制完成");
+  const normalizedReason = normalizeGovernanceReason(reason, "force_complete_task");
+  const finalize = async (client: PoolClient, stoppedWorker: boolean): Promise<TaskCompletionResult> => {
+    try {
+      const result = await completeTaskWithLock(client, challengeId, taskId, normalizedReason);
+      return { taskId, stoppedWorker, alreadyComplete: result.alreadyComplete, isComplete: true };
+    } finally {
+      await releaseTaskExecutionLock(client, taskId);
+    }
+  };
 
   const immediate = await acquireTaskExecutionLock(taskId);
-  if (immediate) {
-    try {
-      const result = await completeTaskWithLock(immediate, challengeId, taskId);
-      return { taskId, stoppedWorker: false, alreadyComplete: result.alreadyComplete, isComplete: true };
-    } finally {
-      await releaseTaskExecutionLock(immediate, taskId);
-    }
-  }
+  if (immediate) return finalize(immediate, false);
 
   const needsStop = await requestTaskCompletionStop(challengeId, taskId, requester);
-  if (!needsStop) return { taskId, stoppedWorker: false, alreadyComplete: true, isComplete: true };
   const deadline = Date.now() + TASK_COMPLETE_WAIT_TIMEOUT_MS;
   while (Date.now() < deadline) {
+    // 已完成且无停止请求时也必须重新持锁审计，不能走未记录的快速返回。
+    if (!needsStop) {
+      const completed = await acquireTaskExecutionLock(taskId);
+      if (completed) return finalize(completed, false);
+      await new Promise((resolve) => setTimeout(resolve, TASK_COMPLETE_POLL_INTERVAL_MS));
+      continue;
+    }
     const state = await pool.query<TaskCompletionGuardRow>(
       `SELECT task_id, challenge_id, is_complete, task, note, fact, finding,
          delete_requested_at, complete_requested_at, complete_stopped_at
@@ -873,25 +984,16 @@ export async function completeTaskByRequester(
     const row = state.rows[0];
     const guard = taskCompletionGuardError(row, challengeId, taskId);
     if (guard) throw new Error(guard);
-    // 另一个并发请求可能已完成最终写入；只有临时请求已清理后才允许返回。
-    if (row!.is_complete === 1 && !row!.complete_requested_at) {
-      return { taskId, stoppedWorker: true, alreadyComplete: true, isComplete: true };
-    }
-    if (!row!.complete_requested_at) throw new Error(`force_complete_task: 任务 #${taskId} 的强制完成请求已失效`);
-    if (row!.complete_stopped_at) {
+    // 另一请求完成最终写入，或本题 Worker 已停止：两条路径都重新持锁并写入本次审计。
+    if ((row!.is_complete === 1 && !row!.complete_requested_at) || row!.complete_stopped_at) {
       const stopped = await acquireTaskExecutionLock(taskId);
-      if (stopped) {
-        try {
-          const result = await completeTaskWithLock(stopped, challengeId, taskId);
-          return { taskId, stoppedWorker: true, alreadyComplete: result.alreadyComplete, isComplete: true };
-        } finally {
-          await releaseTaskExecutionLock(stopped, taskId);
-        }
-      }
+      if (stopped) return finalize(stopped, true);
+    } else if (!row!.complete_requested_at) {
+      throw new Error(`force_complete_task: 任务 #${taskId} 的强制完成请求已失效`);
     }
     await new Promise((resolve) => setTimeout(resolve, TASK_COMPLETE_POLL_INTERVAL_MS));
   }
-  throw new Error(`force_complete_task: 等待任务 #${taskId} 的 Worker 停止超时，任务尚未强制完成`);
+  throw new Error(`force_complete_task: 等待任务 #${taskId} 的 Worker 停止或治理审计超时，任务尚未由本次调用记录为强制完成`);
 }
 
 export async function writeFact(challengeId: number, taskId: number, fact: string, factDetail: string): Promise<TaskRow> {
@@ -1150,6 +1252,20 @@ export async function renderTaskSnapshot(challengeId: number, viewer: "planner" 
   }).join("\n\n");
 }
 
+export async function renderTaskGovernanceSnapshot(challengeId: number): Promise<string> {
+  assertChallengeId(challengeId, "render_task_governance_snapshot");
+  const records = await getTaskGovernance(challengeId);
+  if (records.length === 0) return "（本题暂无 Planner 任务治理记录）";
+  return records.map((record) => [
+    `## 治理记录 #${record.governance_id}`,
+    `- task_id: ${record.task_id}`,
+    `- 治理类型: ${record.governance_type}`,
+    `- 治理原因: ${record.reason}`,
+    `- 治理前任务: ${JSON.stringify(record.task_before)}`,
+    `- 治理后任务: ${record.task_after === null ? "null（任务已删除）" : JSON.stringify(record.task_after)}`,
+  ].join("\n")).join("\n\n");
+}
+
 function fileStamp(): string {
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -1347,6 +1463,7 @@ interface HistoryPublication {
   finished_at: HistoryDate | null;
 }
 export type DatabaseHistoryTaskRow = TaskRow & { compressed_at?: HistoryDate | null };
+type DatabaseHistoryGovernanceRow = Omit<TaskGovernanceRow, "created_at"> & { created_at: HistoryDate };
 
 interface ContestHistoryManifest {
   format: "param-ctf-contest-history";
@@ -1366,6 +1483,7 @@ interface ChallengeHistoryFile {
   task: DatabaseHistoryTaskRow[];
   detail: DetailRow[];
   detail2: Detail2Row[];
+  governance: DatabaseHistoryGovernanceRow[];
 }
 
 interface LoadedContestHistory {
@@ -1424,6 +1542,9 @@ function validateChallengeHistory(file: ChallengeHistoryFile, source: string): v
       typeof challenge.asset !== "string" || typeof challenge.customization !== "string" || typeof challenge.goal !== "string" ||
       !ALL_STATUSES.has(challenge.status)) throw new Error(`Challenge 历史主体无效: ${source}`);
   if (!Array.isArray(file.task) || !Array.isArray(file.detail) || !Array.isArray(file.detail2)) throw new Error(`Challenge 历史缺少数组: ${source}`);
+  // v2 早期快照没有治理数组；只实现旧历史到新版的无损升级。
+  if (file.governance === undefined) file.governance = [];
+  if (!Array.isArray(file.governance)) throw new Error(`Challenge 历史 governance 结构无效: ${source}`);
   for (const row of file.task) {
     if (row.challenge_id !== file.challenge_id || !Number.isInteger(row.task_id) || row.task_id < 1 ||
         (row.is_complete !== 0 && row.is_complete !== 1) || typeof row.task !== "string" || typeof row.note !== "string") {
@@ -1438,6 +1559,19 @@ function validateChallengeHistory(file: ChallengeHistoryFile, source: string): v
   for (const row of file.detail2) {
     if (row.challenge_id !== file.challenge_id || typeof row.finding !== "string" || typeof row.finding_detail !== "string") {
       throw new Error(`历史 detail2 串题或结构无效: ${source}`);
+    }
+  }
+  for (const row of file.governance) {
+    const createdAt = row?.created_at;
+    const validCreatedAt = createdAt instanceof Date
+      ? !Number.isNaN(createdAt.getTime())
+      : typeof createdAt === "string" && createdAt.trim().length > 0 && !Number.isNaN(Date.parse(createdAt));
+    if (!row || !Number.isInteger(row.governance_id) || row.governance_id < 1 ||
+        row.challenge_id !== file.challenge_id || !Number.isInteger(row.task_id) || row.task_id < 1 ||
+        !isTaskGovernanceType(row.governance_type) || typeof row.reason !== "string" ||
+        row.reason !== row.reason.trim() || row.reason.length < 1 || row.reason.length > MAX_GOVERNANCE_REASON_CHARS ||
+        !validCreatedAt || !hasValidGovernanceSnapshots(row.governance_type, row.challenge_id, row.task_id, row.task_before, row.task_after)) {
+      throw new Error(`历史 governance 串题、结构或前后状态不变量无效: ${source}`);
     }
   }
 }
@@ -1468,6 +1602,7 @@ function readV2History(directory: string): LoadedContestHistory {
     files.push(parsed);
   }
   const taskIds = new Set<number>();
+  const governanceIds = new Set<number>();
   let maxTaskId = 0;
   for (const file of files) {
     for (const task of file.task) {
@@ -1475,8 +1610,13 @@ function readV2History(directory: string): LoadedContestHistory {
       taskIds.add(task.task_id);
       maxTaskId = Math.max(maxTaskId, task.task_id);
     }
+    for (const governance of file.governance) {
+      if (governanceIds.has(governance.governance_id)) throw new Error(`历史 governance_id 全局重复: ${governance.governance_id}`);
+      governanceIds.add(governance.governance_id);
+      maxTaskId = Math.max(maxTaskId, governance.task_id);
+    }
   }
-  if (maxTaskId > manifest.last_task_id) throw new Error("历史 task_id 超过 manifest 高水位");
+  if (maxTaskId > manifest.last_task_id) throw new Error("历史 task/governance 的 task_id 超过 manifest 高水位");
   return { directory, manifest, files };
 }
 
@@ -1512,6 +1652,7 @@ function readV1History(file: string): LoadedContestHistory {
     task: old.task.map((row) => ({ ...row, challenge_id: 1 })),
     detail: old.detail.map((row) => ({ ...row, challenge_id: 1 })),
     detail2: (old.detail2 ?? []).map((row) => ({ ...row, challenge_id: 1 })),
+    governance: [],
   };
   validateChallengeHistory(converted, file);
   const maxTaskId = converted.task.reduce((max, row) => Math.max(max, row.task_id), 0);
@@ -1609,9 +1750,13 @@ export async function exportDatabaseHistory(): Promise<string> {
       );
       const detail = await client.query<DetailRow>("SELECT challenge_id, fact, fact_detail FROM detail WHERE challenge_id=$1 ORDER BY fact", [id]);
       const detail2 = await client.query<Detail2Row>("SELECT challenge_id, finding, finding_detail FROM detail2 WHERE challenge_id=$1 ORDER BY finding", [id]);
+      const governance = await client.query<TaskGovernanceRow>(
+        `SELECT governance_id, challenge_id, task_id, governance_type, task_before, task_after, reason, created_at
+         FROM task_governance WHERE challenge_id=$1 ORDER BY governance_id`, [id]
+      );
       const file: ChallengeHistoryFile = {
         format: "param-ctf-challenge-history", version: 2, challenge_id: id, challenge,
-        task: task.rows, detail: detail.rows, detail2: detail2.rows,
+        task: task.rows, detail: detail.rows, detail2: detail2.rows, governance: governance.rows,
       };
       validateChallengeHistory(file, `Challenge #${id}`);
       files.push(file);
@@ -1682,6 +1827,7 @@ export async function restoreDatabaseHistory(reference: string): Promise<Continu
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await client.query("DELETE FROM task_governance");
     await client.query("DELETE FROM detail2");
     await client.query("DELETE FROM detail");
     await client.query("DELETE FROM task");
@@ -1704,6 +1850,15 @@ export async function restoreDatabaseHistory(reference: string): Promise<Continu
       );
     }
     for (const file of history.files) {
+      for (const row of file.governance) {
+        await client.query(
+          `INSERT INTO task_governance
+             (governance_id, challenge_id, task_id, governance_type, task_before, task_after, reason, created_at)
+           OVERRIDING SYSTEM VALUE VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8)`,
+          [row.governance_id, row.challenge_id, row.task_id, row.governance_type,
+            JSON.stringify(row.task_before), row.task_after === null ? null : JSON.stringify(row.task_after), row.reason, row.created_at]
+        );
+      }
       for (const row of file.task) {
         await client.query(
           `INSERT INTO task (task_id, challenge_id, is_complete, task, note, fact, finding, compressed_at)
@@ -1729,6 +1884,9 @@ export async function restoreDatabaseHistory(reference: string): Promise<Continu
     await client.query("UPDATE task_id_state SET last_task_id=$1 WHERE id=1", [highWater]);
     await client.query(
       "SELECT setval(pg_get_serial_sequence('challenge','challenge_id'), COALESCE(MAX(challenge_id),0)+1, false) FROM challenge"
+    );
+    await client.query(
+      "SELECT setval(pg_get_serial_sequence('task_governance','governance_id'), COALESCE(MAX(governance_id),0)+1, false) FROM task_governance"
     );
     await client.query("COMMIT");
     return summary;

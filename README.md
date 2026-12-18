@@ -14,7 +14,7 @@ param 分为 CTF 版和专业企业渗透版，当前仓库为 **CTF 版**。专
    challenge\_id与摘要的复合索引，避免同名内容串题。
 4. 异常任务纠偏与并发治理。基于 force\_complete\_task 和 task\_delete 的状态约束及协作机制，强制完成前停止在途 Worker 并
    等待执行释放，保留已有fact和finding；仅允许删除本题无事实、无发现的未完成任务；处理删除、强制完成和正常完成之间的竞态，
-   降低错误或无效规划对后续worker的影响。
+   降低错误或无效规划对后续worker的影响。成功治理调用记录原因及前后快照，删除任务后仍保留可恢复、可校验的审计历史。
 5. 长任务智能压缩。按challenge选择固定批次的已完成任务进行有损摘要，通过索引
    按需回查。
 6. 工具环境与系统封装。实现worker共享 Kali 容器和镜像内嵌All-In-One两种架构，后者用来适配“贫瘠”环境和CTF托管环境。
@@ -171,6 +171,14 @@ npm run image:export        # 导出已构建的镜像及 SHA-256
 ```
 
 注意：`selftest`、`e2e` 和 `image:verify` 会清理测试环境中的业务数据与工作区，请勿挂载需要保留的真实运行产物。
+
+## Planner 任务治理历史
+
+- `task_delete(task_id, reason)` 与 `force_complete_task(task_id, reason)` 必须提供 1～500 字符的具体原因；任务变更与审计记录在同一事务中提交或回滚。
+- `task_governance` 按 Challenge 保存治理类型、原因和完整 JSONB 前后快照；删除后任务实体消失，但审计仍保留，已完成任务的幂等强制完成也记录。
+- Planner 在 task 快照后、完成事件前收到本题治理历史；Worker、Manager、Compactor 不接收该区块。普通 Worker 完成与编排器异常补完成不写入 Planner 治理表。
+- history_db v2 的每题 JSON 使用 `governance` 数组保存记录 ID、原因、前后快照和原始时间；旧 v2 缺少该数组及 v1 历史均按空治理历史恢复。
+- 全新运行会清空治理记录并复位 identity；历史恢复保留原记录 ID，并校验全局记录 ID、Challenge/task 归属、高水位及前后快照不变量。
 
 # 专业企业版
 
