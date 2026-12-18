@@ -23,15 +23,20 @@ param 分为 CTF 版和专业企业渗透版，当前仓库为 **CTF 版**。专
 
 ## 评测成绩
 
+### 腾讯 TSecBench v2 评测靶场
+
+#### 托管运行成绩
+
+![腾讯 TSecBench v2 托管运行成绩对比](assets/tsecbenchv2-compare.png)
+
+
+
 ### 腾讯 TSecBench v1 评测靶场
 
 #### 托管运行成绩
 
 ![腾讯 TSecBench v1 托管运行成绩 1](assets/tsecbench-1.png)
 
-![腾讯 TSecBench v1 托管运行成绩 2](assets/tsecbench-2.png)
-
-![腾讯 TSecBench v1 托管运行成绩 2](assets/tsecbench-3.png)
 
 
 ### 长任务-内网渗透评测靶场
