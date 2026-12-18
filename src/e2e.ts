@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import type http from "node:http";
-import { initSchema, closePool, getChallenges, getAllTasks, pool } from "./db.js";
+import { initSchema, closePool, getChallenges, getAllTasks, getTaskGovernance, pool } from "./db.js";
 import { resetRunState, listContinuableHistory } from "./scripts.js";
 import { config } from "./config.js";
 import { startMock, resetMockObservations, observedPlannerContexts, observedWorkerContexts, observedToolNames } from "./mock/openai-mock.js";
@@ -127,7 +127,15 @@ async function main(): Promise<void> {
     const plannerContexts = observedPlannerContexts();
     ok(plannerContexts.some((text) => text.includes("Alpha")) && plannerContexts.some((text) => text.includes("Beta")) && plannerContexts.some((text) => text.includes("Gamma")), "三道题都实际创建 Planner");
     ok(!plannerContexts.some((text) => text.includes("Challenge #4（Insufficient）")), "skipped 不创建 Planner");
+    for (const context of plannerContexts) {
+      const taskEnd = context.indexOf("TASK_SNAPSHOT>>>");
+      const governance = context.indexOf("<<<TASK_GOVERNANCE_SNAPSHOT");
+      const events = context.indexOf("本题待处理内部完成事件:");
+      ok(taskEnd >= 0 && governance > taskEnd && events > governance, "每轮 Planner 在任务快照后、完成事件前收到治理历史");
+      ok(context.includes("本题暂无 Planner 任务治理记录"), "空治理历史也有明确区块");
+    }
     const workerContexts = observedWorkerContexts();
+    ok(workerContexts.every((context) => !context.includes("TASK_GOVERNANCE_SNAPSHOT")), "Worker 上下文不包含治理区块");
     for (const context of workerContexts) {
       const own = context.match(/你只执行 Challenge #(\d+)/)?.[1];
       ok(own, "Worker 消息含绑定 Challenge");
@@ -206,19 +214,32 @@ async function main(): Promise<void> {
     if (governed.code !== 0) throw new Error(`Planner 强制完成链路失败\n${governed.output}`);
     checks++;
     const governedTasks = await getAllTasks();
-    equal(governedTasks.length, 3, "强制完成场景包含一个触发任务和两个长扫描任务");
+    equal(governedTasks.length, 3, "强制完成场景保留三个任务，空任务被删除后仍留治理历史");
     const governedWorkerIds = new Set(observedWorkerContexts().map((context) => context.match(/你只执行 Challenge #\d+ 的任务 #(\d+)/)?.[1]).filter(Boolean));
-    equal(governedWorkerIds.size, 3, "三个任务均真实启动 Worker");
-    ok(governedTasks.every((task) => task.is_complete === 1), "强制完成后全部任务完成");
+    ok(["1", "2", "3"].every((id) => governedWorkerIds.has(id)), "触发任务和两个长扫描任务均真实启动 Worker");
+    ok(governedTasks.every((task) => task.is_complete === 1), "强制完成后全部保留任务完成");
     const longTasks = governedTasks.filter((task) => /TASK-[23]/.test(task.task));
     equal(longTasks.length, 2, "两个长扫描任务由 Planner 同轮强制完成");
-    ok(governed.output.includes("tools=force_complete_task,force_complete_task,wait_for_next_event"), "force_complete_task 可与其他 Planner 决策同批调用");
+    ok(governed.output.includes("tools=force_complete_task,force_complete_task,task_delete,wait_for_next_event"), "两种 Planner 治理可与其他决策同批调用");
     for (const task of longTasks) {
       ok(task.fact?.includes("FACT") && task.finding?.includes("mock 验证完成"), `任务 #${task.task_id} 保留 Worker 已写入的 fact/finding`);
       ok(!task.finding?.includes("任务执行异常"), `任务 #${task.task_id} 不得追加异常 finding`);
     }
     equal((governed.output.match(/强制完成请求已停止 Worker/g) ?? []).length, 2, "编排器实际按 complete 类型中止两个在途 Worker");
     equal((await getChallenges()).filter((row) => row.status === "completed").length, 1, "强制完成后正常生成单题终态报告");
+    const governanceRecords = await getTaskGovernance(1);
+    equal(governanceRecords.filter((row) => row.governance_type === "force_complete_task").length, 2, "E2E 两次强制完成均写入治理历史");
+    equal(governanceRecords.filter((row) => row.governance_type === "task_delete").length, 1, "E2E 删除调用写入治理历史");
+    const deletedGovernance = governanceRecords.find((row) => row.governance_type === "task_delete")!;
+    equal(deletedGovernance.reason, `MOCK-GOVERNANCE-DELETE-${deletedGovernance.task_id}`, "删除治理原因真实入库");
+    ok(deletedGovernance.task_before.task.includes("Alpha-TASK-4"), "删除目标是空 TASK-4，而不是按交错 ID 误选其他任务");
+    equal(deletedGovernance.task_after, null, "删除后任务实体不再存在但审计保留 before");
+    const governedPlannerContexts = observedPlannerContexts();
+    ok(governedPlannerContexts[0]?.includes("本题暂无 Planner 任务治理记录"), "治理场景首轮收到空历史");
+    const governedHistoryContext = governedPlannerContexts.find((context) => context.includes(deletedGovernance.reason) && governanceRecords.filter((row) => row.governance_type === "force_complete_task").every((row) => context.includes(row.reason)));
+    ok(governedHistoryContext, "后续 Planner 收到删除与强制完成治理原因");
+    ok(governedHistoryContext.includes("TASK_SNAPSHOT>>>") && governedHistoryContext.indexOf("TASK_SNAPSHOT>>>") < governedHistoryContext.indexOf("<<<TASK_GOVERNANCE_SNAPSHOT"), "治理历史位于原任务快照之后");
+    ok(observedWorkerContexts().every((context) => !context.includes("TASK_GOVERNANCE_SNAPSHOT") && !context.includes("MOCK-GOVERNANCE-FORCE")), "Worker 不获得治理历史或原因");
     for (const task of longTasks) {
       const workspace = path.join(config.workspacesDir, `task-${task.task_id}`);
       equal(fs.existsSync(path.join(workspace, ".mock-scan-finished")), false, `任务 #${task.task_id} 停止时旧扫描尚未写入完成标记`);

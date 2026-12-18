@@ -19,6 +19,7 @@ import {
   compressTaskBatch,
   MAX_COMPACTED_TASK_CHARS,
   MAX_COMPACTED_FINDING_CHARS,
+  MAX_GOVERNANCE_REASON_CHARS,
   COMPACTOR_TIMEOUT_ONLY_FINDING,
   type CompressionTaskRow,
 } from "./scripts.js";
@@ -142,16 +143,17 @@ function makeForceCompleteTaskTool(challengeId: number, onChanged: () => void) {
   return defineTool({
     name: "force_complete_task",
     label: "force_complete_task",
-    description: "强制完成当前 Challenge 内指定 task_id。若 Worker 在途，先请求停止并等待其完全退出；保留已有 fact/finding，不伪造执行结果。已完成任务幂等返回。可与其他 Planner 决策同轮调用。",
-    promptSnippet: "强制完成本题指定任务（必要时先停止 Worker）；保留证据，且可与其他 Planner 决策同轮使用。",
+    description: `强制完成当前 Challenge 内指定 task_id。reason 必填（1～${MAX_GOVERNANCE_REASON_CHARS} 字符），说明真实治理原因并写入本题历史。若 Worker 在途，先请求停止并等待其完全退出；保留已有 fact/finding，不伪造执行结果。已完成任务幂等返回并保留审计。可与其他 Planner 决策同轮调用。`,
+    promptSnippet: "强制完成本题指定任务（必要时先停止 Worker）；给出真实 reason，保留证据与治理历史。",
     // 同批包含报告等顺序敏感决策时按模型给出的顺序执行，避免报告早于强制完成。
     executionMode: "sequential",
     parameters: Type.Object({
       task_id: Type.Integer({ minimum: 1 }),
+      reason: Type.String({ minLength: 1, maxLength: MAX_GOVERNANCE_REASON_CHARS }),
     }, { additionalProperties: false }),
     async execute(_id, params) {
       try {
-        const result = await completeTaskByRequester(challengeId, params.task_id, "planner");
+        const result = await completeTaskByRequester(challengeId, params.task_id, "planner", params.reason);
         if (!result.alreadyComplete) onChanged();
         const status = result.alreadyComplete
           ? "任务此前已完成，本次幂等返回"
@@ -195,14 +197,15 @@ export function makePlannerTools(challengeId: number, opts: { interrupted?: bool
   const remove = defineTool({
     name: "task_delete",
     label: "task_delete",
-    description: "删除当前 Challenge 内指定 task_id 的空未完成任务；在途 Worker 会先停止并退出。已有 fact/finding 或已完成任务禁止删除。",
-    promptSnippet: "删除本题无证据的未完成任务。",
+    description: `删除当前 Challenge 内指定 task_id 的空未完成任务。reason 必填（1～${MAX_GOVERNANCE_REASON_CHARS} 字符），说明真实治理原因并写入本题历史。在途 Worker 会先停止并退出。已有 fact/finding 或已完成任务禁止删除。`,
+    promptSnippet: "删除本题无证据的未完成任务，并记录真实治理原因。",
     parameters: Type.Object({
       task_id: Type.Integer({ minimum: 1 }),
+      reason: Type.String({ minLength: 1, maxLength: MAX_GOVERNANCE_REASON_CHARS }),
     }, { additionalProperties: false }),
     async execute(_id, params) {
       try {
-        const result = await deleteTask(challengeId, params.task_id);
+        const result = await deleteTask(challengeId, params.task_id, params.reason);
         deleted++;
         return text(`${result.stoppedWorker ? "已停止 Worker 并删除" : "已删除"}本题任务 #${result.taskId}`);
       } catch (e) { return text(`task_delete 失败: ${(e as Error).message}`, true); }
